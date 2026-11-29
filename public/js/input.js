@@ -1,4 +1,4 @@
-// Keyboard, mouse and gamepad sampling, encoded into the 15-byte frame the server expects.
+// Keyboard, mouse, gamepad and touch sampling, encoded into the 15-byte frame the server expects.
 import { encodeInput } from './input-codec.js';
 import { isLayoutKey, mapKeys, PAD_BUTTONS } from './keymap.js';
 import { MouseLook } from './mouse-look.js';
@@ -26,9 +26,10 @@ const stronger = (a, b) => (Math.hypot(b[0], b[1]) > Math.hypot(a[0], a[1]) ? b 
 
 /**
  * Merges the keyboard and mouse (already mapped by the layout) with the first connected gamepad
- * into { buttons, triggers, sticks }. The gamepad is read the same way whatever the layout.
+ * and the touch controls (`touched`, or undefined without them) into { buttons, triggers, sticks }.
+ * The gamepad is read the same way whatever the layout.
  */
-function sample(keys, mouse) {
+export function sampleInput(keys, mouse, touched) {
   const buttons = { ...keys.buttons };
   const triggers = { l2: 0, r2: 0 };
   let left = [keys.sticks.lx, keys.sticks.ly];
@@ -41,6 +42,11 @@ function sample(keys, mouse) {
     for (const [name, index] of Object.entries(TRIGGERS)) triggers[name] = pad.buttons[index]?.value ?? 0;
     left = stronger(left, deadzone(pad.axes[0] ?? 0, pad.axes[1] ?? 0));
     right = stronger(right, deadzone(pad.axes[2] ?? 0, pad.axes[3] ?? 0));
+  }
+  if (touched) {
+    for (const name of touched.buttons) buttons[name] = true;
+    left = stronger(left, touched.left);
+    right = stronger(right, touched.right);
   }
   for (const name of Object.keys(triggers)) if (buttons[name]) triggers[name] ||= 1;
   return { buttons, triggers, sticks: { lx: left[0], ly: left[1], rx: right[0], ry: right[1] } };
@@ -63,9 +69,10 @@ function lockPointer(element) {
 /**
  * Starts sampling. `active()` says whether this page is in control (only then are frames sent);
  * `send(frame)` delivers an ArrayBuffer. `layout` comes from keymap.js. With a mouse-look layout,
- * clicking `screen` locks the pointer to it. `onDrivingChange(on)` reports the driving toggle.
+ * clicking `screen` locks the pointer to it. `touch` is the on-screen controls, if the page has
+ * them. `onDrivingChange(on)` reports the driving toggle. Returns `{ release }`.
  */
-export function startInput({ active, send, layout, screen, onDrivingChange = () => {} }) {
+export function startInput({ active, send, layout, screen, touch = null, onDrivingChange = () => {} }) {
   const latch = new PressLatch(MIN_PRESS_MS);
   const look = new MouseLook();
   const typing = () => document.activeElement?.matches?.('input, textarea, select') === true;
@@ -93,6 +100,7 @@ export function startInput({ active, send, layout, screen, onDrivingChange = () 
   const releaseAll = () => {
     latch.reset();
     look.reset();
+    touch?.reset();
     if (active()) send(encodeInput({}));
     lastFrame = null;
   };
@@ -102,7 +110,8 @@ export function startInput({ active, send, layout, screen, onDrivingChange = () 
   if (layout.mouseLook && screen) {
     // The click that locks the pointer is not a game click: mouse buttons count only once locked.
     screen.addEventListener('click', () => {
-      if (active() && !locked()) lockPointer(screen);
+      // A tap on the touch controls clicks the screen too: the pointer is not theirs to lock.
+      if (active() && !locked() && !touch?.active()) lockPointer(screen);
     });
     screen.addEventListener('contextmenu', (event) => event.preventDefault());
     document.addEventListener('mousemove', (event) => {
@@ -133,7 +142,7 @@ export function startInput({ active, send, layout, screen, onDrivingChange = () 
     const now = performance.now();
     const keys = mapKeys(layout, latch.held(now), { driving });
     const mouse = locked() ? look.sample(now) : [0, 0];
-    const frame = encodeInput(sample(keys, mouse));
+    const frame = encodeInput(sampleInput(keys, mouse, touch?.sample(now)));
     const changed = !sameFrame(frame, lastFrame);
     if ((changed && now - lastSentAt >= MIN_SEND_MS) || now - lastSentAt >= HEARTBEAT_MS) {
       send(frame);
@@ -141,4 +150,5 @@ export function startInput({ active, send, layout, screen, onDrivingChange = () 
       lastSentAt = now;
     }
   }, POLL_MS);
+  return { release: releaseAll };
 }
